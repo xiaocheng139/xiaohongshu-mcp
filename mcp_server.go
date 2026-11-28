@@ -139,6 +139,18 @@ type ReplyNotificationArgs struct {
 	Content   string `json:"content" jsonschema:"回复内容"`
 }
 
+// ListChatsArgs 会话列表参数
+type ListChatsArgs struct {
+	Kind  string `json:"kind,omitempty" jsonschema:"会话类型: all(默认)|group(群聊)|private(私信)"`
+	Limit int    `json:"limit,omitempty" jsonschema:"返回条数上限，默认50"`
+}
+
+// GetChatMessagesArgs 会话消息参数
+type GetChatMessagesArgs struct {
+	ChatID string `json:"chat_id" jsonschema:"会话ID，从 list_chats 的 chat_id 字段获取"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"返回最近的消息条数，默认50"`
+}
+
 // InitMCPServer 初始化 MCP Server
 func InitMCPServer(appServer *AppServer) *mcp.Server {
 	// 创建 MCP Server
@@ -608,7 +620,39 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	logrus.Infof("Registered %d MCP tools", 20)
+	// 工具 21: 会话列表
+	mcp.AddTool(server,
+		&mcp.Tool{
+			Name:        "list_chats",
+			Description: "获取私信和群聊会话列表，按最近消息时间倒序。返回 chat_id、会话名、群人数、最后一条消息。不会标记已读。读具体消息用 get_chat_messages。",
+			Annotations: &mcp.ToolAnnotations{
+				Title:        "List Chats",
+				ReadOnlyHint: true,
+			},
+		},
+		withPanicRecovery("list_chats", func(ctx context.Context, req *mcp.CallToolRequest, args ListChatsArgs) (*mcp.CallToolResult, any, error) {
+			result := appServer.handleListChats(ctx, args.Kind, args.Limit)
+			return convertToMCPResult(result), nil, nil
+		}),
+	)
+
+	// 工具 22: 会话消息
+	mcp.AddTool(server,
+		&mcp.Tool{
+			Name:        "get_chat_messages",
+			Description: "读取一个私信或群聊最近的消息，按时间升序。chat_id 从 list_chats 获取。图片、笔记等非文字消息以「[图片]」「[笔记] 标题」等占位文本返回。注意：打开会话会被标记为已读。",
+			Annotations: &mcp.ToolAnnotations{
+				Title:        "Get Chat Messages",
+				ReadOnlyHint: true,
+			},
+		},
+		withPanicRecovery("get_chat_messages", func(ctx context.Context, req *mcp.CallToolRequest, args GetChatMessagesArgs) (*mcp.CallToolResult, any, error) {
+			result := appServer.handleGetChatMessages(ctx, args.ChatID, args.Limit)
+			return convertToMCPResult(result), nil, nil
+		}),
+	)
+
+	logrus.Infof("Registered %d MCP tools", 22)
 }
 
 // convertToMCPResult 将自定义的 MCPToolResult 转换为官方 SDK 的格式

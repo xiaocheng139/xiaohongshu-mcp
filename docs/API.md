@@ -64,6 +64,8 @@ Token 缺失或无效时，接口返回 HTTP `401 Unauthorized`。命令行参�
 | POST | `/api/v1/feeds/comment/reply` | 回复评论 |
 | POST | `/api/v1/feeds/like` | 点赞/取消点赞 |
 | POST | `/api/v1/feeds/favorite` | 收藏/取消收藏 |
+| GET/POST | `/api/v1/chats/list` | 获取私信/群聊会话列表 |
+| POST | `/api/v1/chats/messages` | 获取会话消息 |
 
 ---
 
@@ -893,6 +895,93 @@ Content-Type: application/json
     "message": "收藏成功"
   },
   "message": "收藏成功"
+}
+```
+
+### 8. 私信与群聊
+
+#### 8.1 获取会话列表
+
+按最近消息时间倒序返回私信和群聊会话，不会标记已读。
+
+**请求**
+```
+GET /api/v1/chats/list?kind=group&limit=20
+```
+或 `POST /api/v1/chats/list`，请求体 `{"kind": "group", "limit": 20}`。
+
+**请求参数说明:**
+- `kind` (string, optional): `all`（默认）| `group` | `private`
+- `limit` (int, optional): 返回条数上限，默认 50
+
+**响应**
+```json
+{
+  "success": true,
+  "data": {
+    "data": {
+      "kind": "group",
+      "chats": [
+        {
+          "chat_id": "138104998267790867",
+          "kind": "group",
+          "name": "澳洲HPGE群",
+          "member_count": 104,
+          "last_message": "群友A: 欢迎加入群聊",
+          "last_time": 1795810999165
+        }
+      ]
+    }
+  },
+  "message": "获取会话列表成功"
+}
+```
+
+#### 8.2 获取会话消息
+
+读取一个会话最近的消息，按时间升序。打开会话会被小红书标记为已读。图片、笔记等非文字消息以「[图片]」「[笔记] 标题」等占位文本返回。
+
+**请求**
+```
+POST /api/v1/chats/messages
+Content-Type: application/json
+```
+
+**请求体**
+```json
+{
+  "chat_id": "138104998267790867",
+  "limit": 50
+}
+```
+
+**请求参数说明:**
+- `chat_id` (string, required): 会话 ID，取自会话列表的 `chat_id`（群聊为 group_id，私信为对方 user_id）
+- `limit` (int, optional): 返回最近的消息条数，默认 50
+
+**响应**
+```json
+{
+  "success": true,
+  "data": {
+    "data": {
+      "chat_id": "138104998267790867",
+      "kind": "group",
+      "name": "澳洲HPGE群",
+      "has_more": true,
+      "messages": [
+        {
+          "id": 3787,
+          "time": 1795810999110,
+          "sender_id": "59b478f850c4b4632da369ab",
+          "nickname": "群友A",
+          "from_me": false,
+          "text": "@wspc Hi，欢迎加入群聊"
+        }
+      ]
+    }
+  },
+  "message": "获取会话消息成功"
 }
 ```
 

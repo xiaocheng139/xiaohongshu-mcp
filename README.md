@@ -891,6 +891,11 @@ npx mcporter list xiaohongshu-mcp
 - `favorite_feed` - 收藏/取消收藏（必需：feed_id, xsec_token）
   - `unfavorite`: 是否取消收藏（可选），true 为取消收藏，默认为收藏
 - `user_profile` - 获取用户个人主页信息（必需：user_id, xsec_token）
+- `list_chats` - 获取私信和群聊会话列表，按最近消息时间倒序，不会标记已读
+  - `kind`: 会话类型（可选），`all`（默认）| `group` | `private`
+  - `limit`: 返回条数上限（可选），默认 50
+- `get_chat_messages` - 读取私信或群聊最近的消息，按时间升序；打开会话会被标记为已读（必需：chat_id，取自 list_chats）
+  - `limit`: 返回最近的消息条数（可选），默认 50
 
 ### 2.4. 使用示例
 
