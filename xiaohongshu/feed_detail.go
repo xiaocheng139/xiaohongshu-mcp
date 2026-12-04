@@ -152,7 +152,7 @@ func (f *FeedDetailAction) GetFeedDetailWithConfig(ctx context.Context, feedID, 
 func closeTabWhenDone(page *rod.Page) (stop func() bool) {
 	ctx := page.GetContext()
 	return context.AfterFunc(ctx, func() {
-		logrus.Warnf("详情页 context 已结束（%v），关闭标签页", ctx.Err())
+		logrus.Warnf("页面 context 已结束（%v），关闭标签页", ctx.Err())
 		_, err := proto.TargetCloseTarget{TargetID: page.TargetID}.Call(page.Browser().Timeout(10 * time.Second))
 		if err != nil {
 			logrus.Warnf("关闭标签页失败: %v", err)

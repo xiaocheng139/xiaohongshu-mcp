@@ -98,7 +98,7 @@ func (c *ChatAction) List(ctx context.Context, kind ChatKind, limit int) (*ChatL
 		limit = 50
 	}
 
-	page := c.page.Timeout(90 * time.Second)
+	page := c.page.Context(ctx).Timeout(90 * time.Second)
 	capture, stop := watchIM(page, "")
 	defer stop()
 
@@ -134,7 +134,8 @@ func (c *ChatAction) Messages(ctx context.Context, chatID string, limit int) (*C
 		limit = 50
 	}
 
-	page := c.page.Timeout(3 * time.Minute)
+	page := c.page.Context(ctx).Timeout(3 * time.Minute)
+	defer closeTabWhenDone(page)()
 	capture, stop := watchIM(page, chatID)
 	defer stop()
 
