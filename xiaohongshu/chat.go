@@ -93,8 +93,8 @@ func NewChatAction(page *rod.Page) *ChatAction {
 
 const chatURL = "https://www.xiaohongshu.com/chat"
 
-// chatIDPattern 群聊 id 是十进制数字，用户 id 是十六进制。
-var chatIDPattern = regexp.MustCompile(`^[0-9a-f]{8,32}$`)
+// chatIDPattern 群聊 id 是十进制数字（可能很短），用户 id 是十六进制。
+var chatIDPattern = regexp.MustCompile(`^(?:[0-9]{1,32}|[0-9a-f]{8,32})$`)
 
 // ParseChatID 校验并规范化会话 ID。
 func ParseChatID(raw string) (string, error) {
@@ -111,7 +111,9 @@ func (c *ChatAction) List(ctx context.Context, kind ChatKind, limit int) (*ChatL
 		limit = 50
 	}
 
-	page := c.page.Context(ctx).Timeout(90 * time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	page := c.page.Context(ctx)
 	capture, stop := watchIM(page, kind, "")
 	defer stop()
 
@@ -155,7 +157,9 @@ func (c *ChatAction) Messages(ctx context.Context, chatID string, limit int) (*C
 		limit = 50
 	}
 
-	page := c.page.Context(ctx).Timeout(3 * time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	page := c.page.Context(ctx)
 	defer closeTabWhenDone(page)()
 	capture, stop := watchIM(page, ChatKindAll, chatID)
 	defer stop()
@@ -175,6 +179,9 @@ func (c *ChatAction) Messages(ctx context.Context, chatID string, limit int) (*C
 
 	// 会话名来自列表接口，与历史接口并发加载，多等一会儿；等不到只是缺名字。
 	_ = capture.waitFor(ctx, 5*time.Second, func(s *imState) bool { return s.groupsLoaded && s.privatesLoaded })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	return buildHistory(capture.snapshot(), chatID, limit), nil
 }
@@ -392,6 +399,12 @@ func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) 
 			return ep == epGroupList || ep == epPrivateList
 		}
 	}
+	// reportIMErr 读会话时列表只用来补会话名，列表出错不影响读消息；读列表时只对请求关注的 kind 上报错误。
+	reportIMErr := func(ep imEndpoint, err error) {
+		if (chatID == "" && wantListErr(ep)) || ep == epGroupHistory || ep == epPrivateHistory {
+			capture.fail(err)
+		}
+	}
 
 	wait := p.EachEvent(func(e *proto.NetworkRequestWillBeSent) {
 		if e.Request.Method != "GET" {
@@ -410,12 +423,7 @@ func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) 
 			return
 		}
 		delete(requests, e.RequestID)
-		// 读会话时列表只用来补会话名，列表出错不影响读消息；读列表时只对请求关注的 kind 上报错误。
-		report := func(err error) {
-			if (chatID == "" && wantListErr(r.ep)) || r.ep == epGroupHistory || r.ep == epPrivateHistory {
-				capture.fail(err)
-			}
-		}
+		report := func(err error) { reportIMErr(r.ep, err) }
 		if r.status < 200 || r.status >= 300 {
 			report(fmt.Errorf("消息接口请求失败（HTTP %d）", r.status))
 			return
@@ -429,7 +437,15 @@ func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) 
 			report(err)
 		}
 	}, func(e *proto.NetworkLoadingFailed) {
+		r, ok := requests[e.RequestID]
+		if !ok {
+			return
+		}
 		delete(requests, e.RequestID)
+		// 页面自己取消的请求（导航、重复请求）不算错误。
+		if !e.Canceled {
+			reportIMErr(r.ep, fmt.Errorf("消息接口网络错误: %s", e.ErrorText))
+		}
 	})
 
 	done := make(chan struct{})
@@ -633,10 +649,18 @@ func parsePrivateChats(body []byte) ([]ChatSummary, string, int, error) {
 
 func parseHistory(body []byte) ([]rawChatMessage, error) {
 	var data struct {
+		// 群聊历史在 data 里还有一层 result；私信历史没有。
+		Result *struct {
+			Success bool `json:"success"`
+			Code    int  `json:"code"`
+		} `json:"result"`
 		Messages []rawChatMessage `json:"out_message_list"`
 	}
 	if err := decodeIM(body, &data); err != nil {
 		return nil, err
+	}
+	if data.Result != nil && !data.Result.Success {
+		return nil, fmt.Errorf("消息接口返回失败（result.code=%d）", data.Result.Code)
 	}
 	return data.Messages, nil
 }

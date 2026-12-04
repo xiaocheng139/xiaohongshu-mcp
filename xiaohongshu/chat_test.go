@@ -49,10 +49,14 @@ func TestParseChatID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, testGroupID, id)
 
-	_, err = ParseChatID("bad-id!")
-	assert.Error(t, err)
-	_, err = ParseChatID("short")
-	assert.Error(t, err)
+	id, err = ParseChatID("200")
+	require.NoError(t, err, "短的十进制群 id 应能通过")
+	assert.Equal(t, "200", id)
+
+	for _, bad := range []string{"bad-id!", "abc", "../chat", ""} {
+		_, err = ParseChatID(bad)
+		assert.Error(t, err, bad)
+	}
 }
 
 func TestChatListMergesSortsAndLimits(t *testing.T) {
@@ -149,6 +153,16 @@ func TestHistoryExhaustedStopsPagination(t *testing.T) {
 	assert.False(t, snap.hasMore())
 	h := buildHistory(snap, "0123456789abcdef", 50)
 	assert.False(t, h.HasMore)
+}
+
+func TestParseHistoryRejectsFailedGroupResult(t *testing.T) {
+	_, err := parseHistory([]byte(`{"code":0,"success":true,"data":{"result":{"success":false,"code":-1},"out_message_list":[]}}`))
+	assert.ErrorContains(t, err, "result.code=-1")
+
+	// 私信历史没有 result，空列表应正常返回。
+	msgs, err := parseHistory([]byte(`{"code":0,"success":true,"data":{"out_message_list":[]}}`))
+	require.NoError(t, err)
+	assert.Empty(t, msgs)
 }
 
 func TestClassifyIMURLIgnoresOtherChats(t *testing.T) {

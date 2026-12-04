@@ -424,7 +424,13 @@ func (s *AppServer) listChatsHandler(c *gin.Context) {
 		}
 	} else {
 		req.Kind = c.Query("kind")
-		if limit, err := strconv.Atoi(c.Query("limit")); err == nil {
+		if raw := c.Query("limit"); raw != "" {
+			limit, err := strconv.Atoi(raw)
+			if err != nil {
+				respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+					"请求参数错误", "limit 必须是整数")
+				return
+			}
 			req.Limit = limit
 		}
 	}

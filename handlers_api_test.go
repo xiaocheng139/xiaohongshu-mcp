@@ -66,4 +66,13 @@ func TestChatHandlersRejectInvalidParams(t *testing.T) {
 		app.listChatsHandler(c)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 	})
+
+	t.Run("invalid GET limit returns 400", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/chats/list?limit=abc", nil)
+
+		app.listChatsHandler(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
 }
