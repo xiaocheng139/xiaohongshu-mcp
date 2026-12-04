@@ -142,3 +142,15 @@ type LikeNotificationRequest struct {
 	CommentID string `json:"comment_id" binding:"required"`
 	Unlike    bool   `json:"unlike,omitempty"`
 }
+
+// ListChatsRequest 会话列表请求
+type ListChatsRequest struct {
+	Kind  string `json:"kind,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// ChatMessagesRequest 会话消息请求
+type ChatMessagesRequest struct {
+	ChatID string `json:"chat_id" binding:"required"`
+	Limit  int    `json:"limit,omitempty"`
+}

@@ -890,6 +890,11 @@ After successful connection, you can use the following MCP tools:
 - `favorite_feed` - Favorite / unfavorite a note (required: feed_id, xsec_token)
   - `unfavorite`: Whether to unfavorite (optional), true to unfavorite, default is favorite
 - `user_profile` - Get user profile information (required: user_id, xsec_token)
+- `list_chats` - List direct-message and group chats, newest first; does not mark anything read
+  - `kind`: Chat type (optional), `all` (default) | `group` | `private`
+  - `limit`: Max chats to return (optional), default 50
+- `get_chat_messages` - Read the latest messages of a direct or group chat, oldest first; opening the chat marks it read (required: chat_id, from list_chats)
+  - `limit`: Number of latest messages to return (optional), default 50
 
 ### 2.4. Usage Examples
 

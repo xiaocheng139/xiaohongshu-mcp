@@ -649,6 +649,38 @@ func (s *XiaohongshuService) ReplyNotification(ctx context.Context, commentID, c
 	return xiaohongshu.NewNotificationAction(page).Reply(ctx, commentID, content)
 }
 
+// ListChats 获取私信/群聊会话列表
+func (s *XiaohongshuService) ListChats(ctx context.Context, kind string, limit int) (*xiaohongshu.ChatList, error) {
+	parsed, err := xiaohongshu.ParseChatKind(kind)
+	if err != nil {
+		return nil, err
+	}
+
+	b := newBrowser()
+	defer b.Close()
+
+	page := b.NewPage()
+	defer page.Close()
+
+	return xiaohongshu.NewChatAction(page).List(ctx, parsed, limit)
+}
+
+// GetChatMessages 获取会话最近的消息
+func (s *XiaohongshuService) GetChatMessages(ctx context.Context, chatID string, limit int) (*xiaohongshu.ChatHistory, error) {
+	parsedID, err := xiaohongshu.ParseChatID(chatID)
+	if err != nil {
+		return nil, err
+	}
+
+	b := newBrowser()
+	defer b.Close()
+
+	page := b.NewPage()
+	defer page.Close()
+
+	return xiaohongshu.NewChatAction(page).Messages(ctx, parsedID, limit)
+}
+
 func newBrowser() *headless_browser.Browser {
 	return browser.NewBrowser(configs.IsHeadless(),
 		browser.WithFingerprintSeed(configs.FingerprintSeed()),

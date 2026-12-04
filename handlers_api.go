@@ -411,3 +411,68 @@ func (s *AppServer) likeNotificationHandler(c *gin.Context) {
 
 	respondSuccess(c, map[string]any{"data": result}, "操作成功")
 }
+
+// listChatsHandler 获取会话列表。两个参数都可选，因此 GET 走 query、POST 走 JSON。
+func (s *AppServer) listChatsHandler(c *gin.Context) {
+	var req ListChatsRequest
+
+	if c.Request.Method == http.MethodPost {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+				"请求参数错误", err.Error())
+			return
+		}
+	} else {
+		req.Kind = c.Query("kind")
+		if raw := c.Query("limit"); raw != "" {
+			limit, err := strconv.Atoi(raw)
+			if err != nil {
+				respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+					"请求参数错误", "limit 必须是整数")
+				return
+			}
+			req.Limit = limit
+		}
+	}
+
+	if _, err := xiaohongshu.ParseChatKind(req.Kind); err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
+	result, err := s.xiaohongshuService.ListChats(c.Request.Context(), req.Kind, req.Limit)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "LIST_CHATS_FAILED",
+			"获取会话列表失败", err.Error())
+		return
+	}
+
+	respondSuccess(c, map[string]any{"data": result}, "获取会话列表成功")
+}
+
+// chatMessagesHandler 获取会话消息
+func (s *AppServer) chatMessagesHandler(c *gin.Context) {
+	var req ChatMessagesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
+	chatID, err := xiaohongshu.ParseChatID(req.ChatID)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
+	result, err := s.xiaohongshuService.GetChatMessages(c.Request.Context(), chatID, req.Limit)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "GET_CHAT_MESSAGES_FAILED",
+			"获取会话消息失败", err.Error())
+		return
+	}
+
+	respondSuccess(c, map[string]any{"data": result}, "获取会话消息成功")
+}

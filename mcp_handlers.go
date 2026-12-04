@@ -879,3 +879,33 @@ func (s *AppServer) handleLikeNotification(ctx context.Context, commentID string
 
 	return marshalMCPResult(result, "点赞")
 }
+
+// handleListChats 获取会话列表
+func (s *AppServer) handleListChats(ctx context.Context, kind string, limit int) *MCPToolResult {
+	logrus.Infof("MCP: 获取会话列表 kind=%s limit=%d", kind, limit)
+
+	result, err := s.xiaohongshuService.ListChats(ctx, kind, limit)
+	if err != nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{Type: "text", Text: "获取会话列表失败: " + err.Error()}},
+			IsError: true,
+		}
+	}
+
+	return marshalMCPResult(result, "获取会话列表")
+}
+
+// handleGetChatMessages 获取会话消息
+func (s *AppServer) handleGetChatMessages(ctx context.Context, chatID string, limit int) *MCPToolResult {
+	logrus.Infof("MCP: 获取会话消息 chat=%s limit=%d", chatID, limit)
+
+	result, err := s.xiaohongshuService.GetChatMessages(ctx, chatID, limit)
+	if err != nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{Type: "text", Text: "获取会话消息失败: " + err.Error()}},
+			IsError: true,
+		}
+	}
+
+	return marshalMCPResult(result, "获取会话消息")
+}
