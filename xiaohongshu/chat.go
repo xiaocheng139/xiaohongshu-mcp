@@ -1,6 +1,7 @@
 package xiaohongshu
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -55,7 +56,7 @@ type ChatSummary struct {
 type ChatList struct {
 	Kind ChatKind `json:"kind"`
 	// HasMore 表示平台返回的总会话数超过本次返回的条数（仅读取首屏列表，不自动翻页）。
-	HasMore bool          `json:"has_more,omitempty"`
+	HasMore bool          `json:"has_more"`
 	Chats   []ChatSummary `json:"chats"`
 }
 
@@ -177,8 +178,10 @@ func (c *ChatAction) Messages(ctx context.Context, chatID string, limit int) (*C
 		return nil, err
 	}
 
-	// 会话名来自列表接口，与历史接口并发加载，多等一会儿；等不到只是缺名字。
-	_ = capture.waitFor(ctx, 5*time.Second, func(s *imState) bool { return s.groupsLoaded && s.privatesLoaded })
+	// 会话名和账号 ID 来自列表接口，与历史接口并发加载，多等一会儿；拿到所需信息或两类列表都已加载即可返回。
+	_ = capture.waitFor(ctx, 5*time.Second, func(s *imState) bool {
+		return (s.selfID != "" && s.findChat(chatID) != nil) || (s.groupsLoaded && s.privatesLoaded)
+	})
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -223,13 +226,13 @@ func (c *ChatAction) loadOlder(ctx context.Context, page *rod.Page, capture *imC
 			return nil
 		}
 
-		pages := snap.pages
+		progress := snap.progress
 		if err := page.Mouse.Scroll(0, -1200, 5); err != nil {
 			return fmt.Errorf("滚动加载失败: %w", err)
 		}
 		humanize.Delay(ctx, humanize.BetweenScroll)
 
-		err := capture.waitFor(ctx, 3*time.Second, func(s *imState) bool { return s.pages > pages })
+		err := capture.waitFor(ctx, 3*time.Second, func(s *imState) bool { return s.progress > progress })
 		if err == nil {
 			stalled = 0
 		} else if errors.Is(err, errIMWaitTimeout) {
@@ -259,6 +262,7 @@ type imState struct {
 	privatesLoaded   bool
 	kind             ChatKind
 	pages            int
+	progress         int // 收到新消息或确认历史耗尽的次数；重复页不计入
 	historyExhausted bool
 	messages         map[int64]rawChatMessage
 }
@@ -279,11 +283,24 @@ func (s *imState) hasMore() bool {
 	return len(s.messages) > 0
 }
 
+// findChat 在已加载的会话列表里查找会话。
+func (s *imState) findChat(chatID string) *ChatSummary {
+	for _, list := range [][]ChatSummary{s.groups, s.privates} {
+		for i := range list {
+			if list[i].ChatID == chatID {
+				return &list[i]
+			}
+		}
+	}
+	return nil
+}
+
 // imCapture 收集页面自己发出的 IM 接口响应，不重放请求、不自己签名。
 type imCapture struct {
-	mu      sync.Mutex
-	state   imState
-	err     error
+	mu    sync.Mutex
+	state imState
+	// errs 按接口记录最近一次错误；同一接口之后成功会清除，重试成功不再影响等待。
+	errs    map[imEndpoint]error
 	changed chan struct{}
 }
 
@@ -291,20 +308,38 @@ func (c *imCapture) update(fn func(s *imState)) {
 	c.mu.Lock()
 	fn(&c.state)
 	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *imCapture) fail(ep imEndpoint, err error) {
+	c.mu.Lock()
+	c.errs[ep] = err
+	c.mu.Unlock()
+	c.notify()
+}
+
+// clearErr 在接口成功后清除它之前的错误。
+func (c *imCapture) clearErr(ep imEndpoint) {
+	c.mu.Lock()
+	delete(c.errs, ep)
+	c.mu.Unlock()
+}
+
+func (c *imCapture) notify() {
 	select {
 	case c.changed <- struct{}{}:
 	default:
 	}
 }
 
-func (c *imCapture) fail(err error) {
-	c.mu.Lock()
-	c.err = err
-	c.mu.Unlock()
-	select {
-	case c.changed <- struct{}{}:
-	default:
+// firstErr 按接口顺序返回一个错误，调用方需持锁。
+func (c *imCapture) firstErr() error {
+	for ep := epGroupList; ep <= epPrivateHistory; ep++ {
+		if err := c.errs[ep]; err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // snapshot 拷贝一份当前状态，调用方无需持锁。
@@ -324,7 +359,7 @@ func (c *imCapture) waitFor(ctx context.Context, timeout time.Duration, cond fun
 	defer deadline.Stop()
 	for {
 		c.mu.Lock()
-		ok, err := cond(&c.state), c.err
+		ok, err := cond(&c.state), c.firstErr()
 		c.mu.Unlock()
 		if ok {
 			return nil
@@ -376,13 +411,18 @@ func classifyIMURL(raw, chatID string) imEndpoint {
 	return epNone
 }
 
+func newIMCapture() *imCapture {
+	return &imCapture{
+		state:   imState{messages: map[int64]rawChatMessage{}},
+		errs:    map[imEndpoint]error{},
+		changed: make(chan struct{}, 1),
+	}
+}
+
 // watchIM 监听 IM 接口响应。chatID 为空时只收会话列表，且按 kind 过滤要上报错误的列表接口。
 func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) {
 	p, cancel := page.WithCancel()
-	capture := &imCapture{
-		state:   imState{messages: map[int64]rawChatMessage{}},
-		changed: make(chan struct{}, 1),
-	}
+	capture := newIMCapture()
 	type pending struct {
 		ep     imEndpoint
 		status int
@@ -402,11 +442,13 @@ func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) 
 	// reportIMErr 读会话时列表只用来补会话名，列表出错不影响读消息；读列表时只对请求关注的 kind 上报错误。
 	reportIMErr := func(ep imEndpoint, err error) {
 		if (chatID == "" && wantListErr(ep)) || ep == epGroupHistory || ep == epPrivateHistory {
-			capture.fail(err)
+			capture.fail(ep, err)
 		}
 	}
 
 	wait := p.EachEvent(func(e *proto.NetworkRequestWillBeSent) {
+		// 重定向时 CDP 复用 RequestID，先清掉上一跳的记录，只跟踪当前地址。
+		delete(requests, e.RequestID)
 		if e.Request.Method != "GET" {
 			return
 		}
@@ -435,7 +477,9 @@ func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) 
 		}
 		if err := capture.apply(r.ep, body); err != nil {
 			report(err)
+			return
 		}
+		capture.clearErr(r.ep)
 	}, func(e *proto.NetworkLoadingFailed) {
 		r, ok := requests[e.RequestID]
 		if !ok {
@@ -505,7 +549,7 @@ func (c *imCapture) apply(ep imEndpoint, body []byte) error {
 			}
 		})
 	case epGroupHistory, epPrivateHistory:
-		msgs, err := parseHistory(body)
+		msgs, listed, err := parseHistory(body)
 		if err != nil {
 			return err
 		}
@@ -516,12 +560,25 @@ func (c *imCapture) apply(ep imEndpoint, body []byte) error {
 		c.update(func(s *imState) {
 			s.kind = kind
 			s.pages++
-			if len(msgs) == 0 {
-				s.historyExhausted = true
+			if !listed {
 				return
 			}
+			if len(msgs) == 0 {
+				if !s.historyExhausted {
+					s.historyExhausted = true
+					s.progress++
+				}
+				return
+			}
+			added := false
 			for _, m := range msgs {
+				if _, ok := s.messages[m.StoreID]; !ok {
+					added = true
+				}
 				s.messages[m.StoreID] = m
+			}
+			if added {
+				s.progress++
 			}
 		})
 	}
@@ -543,6 +600,9 @@ func decodeIM(body []byte, data any) error {
 	}
 	if !env.Success || env.Code != 0 {
 		return fmt.Errorf("消息接口返回失败（code=%d）: %s", env.Code, env.Msg)
+	}
+	if d := bytes.TrimSpace(env.Data); len(d) == 0 || bytes.Equal(d, []byte("null")) {
+		return errors.New("消息接口响应缺少 data")
 	}
 	if err := json.Unmarshal(env.Data, data); err != nil {
 		return fmt.Errorf("解析消息接口 data 失败: %w", err)
@@ -647,22 +707,27 @@ func parsePrivateChats(body []byte) ([]ChatSummary, string, int, error) {
 	return chats, selfID, data.Total, nil
 }
 
-func parseHistory(body []byte) ([]rawChatMessage, error) {
+// parseHistory 解析历史页。listed 为 false 表示响应里没有消息列表（缺失或 null），
+// 此时不能判断是否到顶，调用方不应把它当作空页。
+func parseHistory(body []byte) (msgs []rawChatMessage, listed bool, err error) {
 	var data struct {
 		// 群聊历史在 data 里还有一层 result；私信历史没有。
 		Result *struct {
 			Success bool `json:"success"`
 			Code    int  `json:"code"`
 		} `json:"result"`
-		Messages []rawChatMessage `json:"out_message_list"`
+		Messages *[]rawChatMessage `json:"out_message_list"`
 	}
 	if err := decodeIM(body, &data); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if data.Result != nil && !data.Result.Success {
-		return nil, fmt.Errorf("消息接口返回失败（result.code=%d）", data.Result.Code)
+		return nil, false, fmt.Errorf("消息接口返回失败（result.code=%d）", data.Result.Code)
 	}
-	return data.Messages, nil
+	if data.Messages == nil {
+		return nil, false, nil
+	}
+	return *data.Messages, true, nil
 }
 
 // mergeChats 合并分页结果；页面会重复请求同一页，按 ChatID 去重。
@@ -713,12 +778,8 @@ func buildHistory(s imState, chatID string, limit int) *ChatHistory {
 	}
 
 	h := &ChatHistory{ChatID: chatID, Kind: s.kind, HasMore: more, Messages: make([]ChatMessage, 0, len(msgs))}
-	for _, list := range [][]ChatSummary{s.groups, s.privates} {
-		for _, c := range list {
-			if c.ChatID == chatID {
-				h.Name = c.Name
-			}
-		}
+	if c := s.findChat(chatID); c != nil {
+		h.Name = c.Name
 	}
 	for _, r := range msgs {
 		h.Messages = append(h.Messages, convertChatMessage(r, s.selfID))

@@ -1,7 +1,11 @@
 package xiaohongshu
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -83,8 +87,9 @@ func TestChatListMergesSortsAndLimits(t *testing.T) {
 }
 
 func TestBuildHistoryDecodesNestedContent(t *testing.T) {
-	msgs, err := parseHistory([]byte(groupHistoryBody))
+	msgs, listed, err := parseHistory([]byte(groupHistoryBody))
 	require.NoError(t, err)
+	require.True(t, listed)
 
 	groups, selfID, _, err := parseGroupChats([]byte(groupListBody))
 	require.NoError(t, err)
@@ -139,10 +144,7 @@ func TestBuildHistoryKeepsMostRecentByCreatedAt(t *testing.T) {
 }
 
 func TestHistoryExhaustedStopsPagination(t *testing.T) {
-	c := &imCapture{
-		state:   imState{messages: map[int64]rawChatMessage{}},
-		changed: make(chan struct{}, 1),
-	}
+	c := newIMCapture()
 	require.NoError(t, c.apply(epPrivateHistory, []byte(`{"code":0,"success":true,"data":{"out_message_list":[{"store_id":50,"created_at":1000}]}}`)))
 	snap := c.snapshot()
 	assert.True(t, snap.hasMore())
@@ -156,12 +158,13 @@ func TestHistoryExhaustedStopsPagination(t *testing.T) {
 }
 
 func TestParseHistoryRejectsFailedGroupResult(t *testing.T) {
-	_, err := parseHistory([]byte(`{"code":0,"success":true,"data":{"result":{"success":false,"code":-1},"out_message_list":[]}}`))
+	_, _, err := parseHistory([]byte(`{"code":0,"success":true,"data":{"result":{"success":false,"code":-1},"out_message_list":[]}}`))
 	assert.ErrorContains(t, err, "result.code=-1")
 
 	// 私信历史没有 result，空列表应正常返回。
-	msgs, err := parseHistory([]byte(`{"code":0,"success":true,"data":{"out_message_list":[]}}`))
+	msgs, listed, err := parseHistory([]byte(`{"code":0,"success":true,"data":{"out_message_list":[]}}`))
 	require.NoError(t, err)
+	assert.True(t, listed)
 	assert.Empty(t, msgs)
 }
 
@@ -176,6 +179,63 @@ func TestClassifyIMURLIgnoresOtherChats(t *testing.T) {
 }
 
 func TestDecodeIMRejectsFailure(t *testing.T) {
-	_, err := parseHistory([]byte(`{"code":-100,"success":false,"msg":"登录已过期"}`))
+	_, _, err := parseHistory([]byte(`{"code":-100,"success":false,"msg":"登录已过期"}`))
 	assert.ErrorContains(t, err, "登录已过期")
+}
+
+func TestDecodeIMRejectsNullData(t *testing.T) {
+	for _, body := range []string{
+		`{"code":0,"success":true,"data":null}`,
+		`{"code":0,"success":true}`,
+	} {
+		_, _, _, err := parsePrivateChats([]byte(body))
+		assert.ErrorContains(t, err, "缺少 data", body)
+	}
+}
+
+func TestMissingMessageListIsNotEmptyPage(t *testing.T) {
+	c := newIMCapture()
+	require.NoError(t, c.apply(epPrivateHistory, []byte(`{"code":0,"success":true,"data":{"out_message_list":[{"store_id":50,"created_at":1000}]}}`)))
+
+	// 缺失或为 null 的消息列表无法判断是否到顶，不能标记为已耗尽，也不算翻页进展。
+	for _, body := range []string{
+		`{"code":0,"success":true,"data":{}}`,
+		`{"code":0,"success":true,"data":{"out_message_list":null}}`,
+	} {
+		require.NoError(t, c.apply(epPrivateHistory, []byte(body)))
+		snap := c.snapshot()
+		assert.True(t, snap.hasMore(), body)
+		assert.Equal(t, 1, snap.progress, body)
+	}
+}
+
+func TestDuplicateHistoryPageIsNotProgress(t *testing.T) {
+	c := newIMCapture()
+	page := []byte(`{"code":0,"success":true,"data":{"out_message_list":[{"store_id":50,"created_at":1000}]}}`)
+	require.NoError(t, c.apply(epPrivateHistory, page))
+	require.NoError(t, c.apply(epPrivateHistory, page))
+	snap := c.snapshot()
+	assert.Equal(t, 2, snap.pages)
+	assert.Equal(t, 1, snap.progress, "重复页不算翻页进展")
+
+	require.NoError(t, c.apply(epPrivateHistory, []byte(`{"code":0,"success":true,"data":{"out_message_list":[{"store_id":49,"created_at":900}]}}`)))
+	assert.Equal(t, 2, c.snapshot().progress)
+}
+
+func TestEndpointErrorClearedAfterSuccess(t *testing.T) {
+	c := newIMCapture()
+	c.fail(epPrivateHistory, errors.New("网络错误"))
+	ctx := context.Background()
+	never := func(*imState) bool { return false }
+	assert.ErrorContains(t, c.waitFor(ctx, time.Second, never), "网络错误")
+
+	// 同一接口重试成功后，旧错误不再让等待失败。
+	c.clearErr(epPrivateHistory)
+	assert.ErrorIs(t, c.waitFor(ctx, 10*time.Millisecond, never), errIMWaitTimeout)
+}
+
+func TestChatListAlwaysSerializesHasMore(t *testing.T) {
+	b, err := json.Marshal(ChatList{Kind: ChatKindAll, Chats: []ChatSummary{}})
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `"has_more":false`)
 }
