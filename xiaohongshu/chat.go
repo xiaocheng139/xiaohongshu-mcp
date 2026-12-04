@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -52,8 +53,10 @@ type ChatSummary struct {
 
 // ChatList 会话列表。
 type ChatList struct {
-	Kind  ChatKind      `json:"kind"`
-	Chats []ChatSummary `json:"chats"`
+	Kind ChatKind `json:"kind"`
+	// HasMore 表示平台返回的总会话数超过本次返回的条数（仅读取首屏列表，不自动翻页）。
+	HasMore bool          `json:"has_more,omitempty"`
+	Chats   []ChatSummary `json:"chats"`
 }
 
 // ChatMessage 一条聊天消息。
@@ -62,7 +65,8 @@ type ChatMessage struct {
 	Time     int64  `json:"time"` // 毫秒时间戳
 	SenderID string `json:"sender_id"`
 	Nickname string `json:"nickname,omitempty"` // 仅群聊消息带发送者昵称
-	FromMe   bool   `json:"from_me"`
+	// FromMe 为 nil 表示未能从页面获取到当前登录账号 ID，无法判定是否为自己发送。
+	FromMe *bool `json:"from_me,omitempty"`
 	// Text 是页面上的预览文本：文字原样返回，图片/笔记等为「[图片]」「[笔记] 标题」这类占位。
 	Text    string `json:"text"`
 	Revoked bool   `json:"revoked,omitempty"`
@@ -92,14 +96,23 @@ const chatURL = "https://www.xiaohongshu.com/chat"
 // chatIDPattern 群聊 id 是十进制数字，用户 id 是十六进制。
 var chatIDPattern = regexp.MustCompile(`^[0-9a-f]{8,32}$`)
 
-// List 读取会话列表，按最近消息时间倒序。
+// ParseChatID 校验并规范化会话 ID。
+func ParseChatID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if !chatIDPattern.MatchString(id) {
+		return "", fmt.Errorf("无效的 chat_id %q，应取自 list_chats", id)
+	}
+	return id, nil
+}
+
+// List 读取会话列表（首屏），按最近消息时间倒序。
 func (c *ChatAction) List(ctx context.Context, kind ChatKind, limit int) (*ChatList, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 
 	page := c.page.Context(ctx).Timeout(90 * time.Second)
-	capture, stop := watchIM(page, "")
+	capture, stop := watchIM(page, kind, "")
 	defer stop()
 
 	if err := page.Navigate(chatURL); err != nil {
@@ -115,20 +128,28 @@ func (c *ChatAction) List(ctx context.Context, kind ChatKind, limit int) (*ChatL
 
 	snap := capture.snapshot()
 	var chats []ChatSummary
+	var total int
 	if kind != ChatKindPrivate {
 		chats = append(chats, snap.groups...)
+		total += max(snap.groupTotal, len(snap.groups))
 	}
 	if kind != ChatKindGroup {
 		chats = append(chats, snap.privates...)
+		total += max(snap.privateTotal, len(snap.privates))
 	}
-	return &ChatList{Kind: kind, Chats: sortChats(chats, limit)}, nil
+	sorted := sortChats(chats, limit)
+	return &ChatList{
+		Kind:    kind,
+		HasMore: total > len(sorted),
+		Chats:   sorted,
+	}, nil
 }
 
 // Messages 读取会话最近的 limit 条消息。打开会话会被小红书标记为已读。
 func (c *ChatAction) Messages(ctx context.Context, chatID string, limit int) (*ChatHistory, error) {
-	chatID = strings.TrimSpace(chatID)
-	if !chatIDPattern.MatchString(chatID) {
-		return nil, fmt.Errorf("无效的 chat_id %q，应取自 list_chats", chatID)
+	chatID, err := ParseChatID(chatID)
+	if err != nil {
+		return nil, err
 	}
 	if limit <= 0 {
 		limit = 50
@@ -136,7 +157,7 @@ func (c *ChatAction) Messages(ctx context.Context, chatID string, limit int) (*C
 
 	page := c.page.Context(ctx).Timeout(3 * time.Minute)
 	defer closeTabWhenDone(page)()
-	capture, stop := watchIM(page, chatID)
+	capture, stop := watchIM(page, ChatKindAll, chatID)
 	defer stop()
 
 	if err := page.Navigate(chatURL + "/" + chatID); err != nil {
@@ -174,6 +195,12 @@ func (c *ChatAction) loadOlder(ctx context.Context, page *rod.Page, capture *imC
 		maxStalled = 3 // 连续几轮滚动都没有新页就认为到顶
 	)
 
+	// 首屏已满足 limit 或确认无更早消息时直接返回，不依赖消息区 DOM（例如空会话只渲染空状态）。
+	snap := capture.snapshot()
+	if len(snap.messages) >= limit || !snap.hasMore() {
+		return nil
+	}
+
 	list, err := page.Element(".xhs-im-msg-list")
 	if err != nil {
 		return fmt.Errorf("未找到消息区: %w", err)
@@ -195,10 +222,13 @@ func (c *ChatAction) loadOlder(ctx context.Context, page *rod.Page, capture *imC
 		}
 		humanize.Delay(ctx, humanize.BetweenScroll)
 
-		if capture.waitFor(ctx, 3*time.Second, func(s *imState) bool { return s.pages > pages }) == nil {
+		err := capture.waitFor(ctx, 3*time.Second, func(s *imState) bool { return s.pages > pages })
+		if err == nil {
 			stalled = 0
-		} else {
+		} else if errors.Is(err, errIMWaitTimeout) {
 			stalled++
+		} else {
+			return err
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -208,20 +238,29 @@ func (c *ChatAction) loadOlder(ctx context.Context, page *rod.Page, capture *imC
 	return nil
 }
 
+// errIMWaitTimeout 区分「翻页未触发新请求」和真正的接口/取消错误。
+var errIMWaitTimeout = errors.New("等待消息接口响应超时")
+
 // imState 是捕获到的接口数据。
 type imState struct {
-	selfID         string
-	groups         []ChatSummary
-	privates       []ChatSummary
-	groupsLoaded   bool
-	privatesLoaded bool
-	kind           ChatKind
-	pages          int
-	messages       map[int64]rawChatMessage
+	selfID           string
+	groups           []ChatSummary
+	privates         []ChatSummary
+	groupTotal       int
+	privateTotal     int
+	groupsLoaded     bool
+	privatesLoaded   bool
+	kind             ChatKind
+	pages            int
+	historyExhausted bool
+	messages         map[int64]rawChatMessage
 }
 
-// hasMore 按最小序号判断是否还有更早的消息；序号从 1 开始。
+// hasMore 判断是否还有更早的消息：收到空页、达到最小序号 1、或已确认耗尽时为 false。
 func (s *imState) hasMore() bool {
+	if s.historyExhausted {
+		return false
+	}
 	if s.pages == 0 {
 		return true
 	}
@@ -289,7 +328,7 @@ func (c *imCapture) waitFor(ctx context.Context, timeout time.Duration, cond fun
 		select {
 		case <-c.changed:
 		case <-deadline.C:
-			return fmt.Errorf("等待超时（%s）", timeout)
+			return fmt.Errorf("%w（%s）", errIMWaitTimeout, timeout)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -330,8 +369,8 @@ func classifyIMURL(raw, chatID string) imEndpoint {
 	return epNone
 }
 
-// watchIM 监听 IM 接口响应。chatID 为空时只收会话列表。
-func watchIM(page *rod.Page, chatID string) (*imCapture, func()) {
+// watchIM 监听 IM 接口响应。chatID 为空时只收会话列表，且按 kind 过滤要上报错误的列表接口。
+func watchIM(page *rod.Page, kind ChatKind, chatID string) (*imCapture, func()) {
 	p, cancel := page.WithCancel()
 	capture := &imCapture{
 		state:   imState{messages: map[int64]rawChatMessage{}},
@@ -342,6 +381,17 @@ func watchIM(page *rod.Page, chatID string) (*imCapture, func()) {
 		status int
 	}
 	requests := make(map[proto.NetworkRequestID]*pending)
+
+	wantListErr := func(ep imEndpoint) bool {
+		switch kind {
+		case ChatKindGroup:
+			return ep == epGroupList
+		case ChatKindPrivate:
+			return ep == epPrivateList
+		default:
+			return ep == epGroupList || ep == epPrivateList
+		}
+	}
 
 	wait := p.EachEvent(func(e *proto.NetworkRequestWillBeSent) {
 		if e.Request.Method != "GET" {
@@ -360,9 +410,9 @@ func watchIM(page *rod.Page, chatID string) (*imCapture, func()) {
 			return
 		}
 		delete(requests, e.RequestID)
-		// 读会话时列表只用来补会话名，列表出错不影响读消息。
+		// 读会话时列表只用来补会话名，列表出错不影响读消息；读列表时只对请求关注的 kind 上报错误。
 		report := func(err error) {
-			if chatID == "" || r.ep == epGroupHistory || r.ep == epPrivateHistory {
+			if (chatID == "" && wantListErr(r.ep)) || r.ep == epGroupHistory || r.ep == epPrivateHistory {
 				capture.fail(err)
 			}
 		}
@@ -409,24 +459,30 @@ func responseBody(p *rod.Page, id proto.NetworkRequestID) ([]byte, error) {
 func (c *imCapture) apply(ep imEndpoint, body []byte) error {
 	switch ep {
 	case epGroupList:
-		chats, selfID, err := parseGroupChats(body)
+		chats, selfID, total, err := parseGroupChats(body)
 		if err != nil {
 			return err
 		}
 		c.update(func(s *imState) {
 			s.groups = mergeChats(s.groups, chats)
+			if total > s.groupTotal {
+				s.groupTotal = total
+			}
 			s.groupsLoaded = true
 			if s.selfID == "" {
 				s.selfID = selfID
 			}
 		})
 	case epPrivateList:
-		chats, selfID, err := parsePrivateChats(body)
+		chats, selfID, total, err := parsePrivateChats(body)
 		if err != nil {
 			return err
 		}
 		c.update(func(s *imState) {
 			s.privates = mergeChats(s.privates, chats)
+			if total > s.privateTotal {
+				s.privateTotal = total
+			}
 			s.privatesLoaded = true
 			if s.selfID == "" {
 				s.selfID = selfID
@@ -444,6 +500,10 @@ func (c *imCapture) apply(ep imEndpoint, body []byte) error {
 		c.update(func(s *imState) {
 			s.kind = kind
 			s.pages++
+			if len(msgs) == 0 {
+				s.historyExhausted = true
+				return
+			}
 			for _, m := range msgs {
 				s.messages[m.StoreID] = m
 			}
@@ -514,12 +574,13 @@ type (
 	}
 )
 
-func parseGroupChats(body []byte) ([]ChatSummary, string, error) {
+func parseGroupChats(body []byte) ([]ChatSummary, string, int, error) {
 	var data struct {
 		Chats []rawGroupChat `json:"chats"`
+		Total int            `json:"total"`
 	}
 	if err := decodeIM(body, &data); err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	var selfID string
 	chats := make([]ChatSummary, 0, len(data.Chats))
@@ -541,15 +602,16 @@ func parseGroupChats(body []byte) ([]ChatSummary, string, error) {
 			LastTime:    r.LastTime,
 		})
 	}
-	return chats, selfID, nil
+	return chats, selfID, data.Total, nil
 }
 
-func parsePrivateChats(body []byte) ([]ChatSummary, string, error) {
+func parsePrivateChats(body []byte) ([]ChatSummary, string, int, error) {
 	var data struct {
 		Chats []rawPrivateChat `json:"chats"`
+		Total int              `json:"total"`
 	}
 	if err := decodeIM(body, &data); err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	var selfID string
 	chats := make([]ChatSummary, 0, len(data.Chats))
@@ -566,7 +628,7 @@ func parsePrivateChats(body []byte) ([]ChatSummary, string, error) {
 			LastTime:    r.LastTime,
 		})
 	}
-	return chats, selfID, nil
+	return chats, selfID, data.Total, nil
 }
 
 func parseHistory(body []byte) ([]rawChatMessage, error) {
@@ -608,20 +670,25 @@ func sortChats(chats []ChatSummary, limit int) []ChatSummary {
 	return chats
 }
 
-// buildHistory 取最近的 limit 条，按时间升序输出。
+// buildHistory 按创建时间升序（时间相同时按 store_id 升序）排序，再截取最近的 limit 条。
 func buildHistory(s imState, chatID string, limit int) *ChatHistory {
-	ids := make([]int64, 0, len(s.messages))
-	for id := range s.messages {
-		ids = append(ids, id)
+	msgs := make([]rawChatMessage, 0, len(s.messages))
+	for _, m := range s.messages {
+		msgs = append(msgs, m)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	sort.Slice(msgs, func(i, j int) bool {
+		if msgs[i].CreatedAt != msgs[j].CreatedAt {
+			return msgs[i].CreatedAt < msgs[j].CreatedAt
+		}
+		return msgs[i].StoreID < msgs[j].StoreID
+	})
 	more := s.hasMore()
-	if len(ids) > limit {
-		ids = ids[len(ids)-limit:]
+	if len(msgs) > limit {
+		msgs = msgs[len(msgs)-limit:]
 		more = true
 	}
 
-	h := &ChatHistory{ChatID: chatID, Kind: s.kind, HasMore: more, Messages: make([]ChatMessage, 0, len(ids))}
+	h := &ChatHistory{ChatID: chatID, Kind: s.kind, HasMore: more, Messages: make([]ChatMessage, 0, len(msgs))}
 	for _, list := range [][]ChatSummary{s.groups, s.privates} {
 		for _, c := range list {
 			if c.ChatID == chatID {
@@ -629,8 +696,8 @@ func buildHistory(s imState, chatID string, limit int) *ChatHistory {
 			}
 		}
 	}
-	for _, id := range ids {
-		h.Messages = append(h.Messages, convertChatMessage(s.messages[id], s.selfID))
+	for _, r := range msgs {
+		h.Messages = append(h.Messages, convertChatMessage(r, s.selfID))
 	}
 	return h
 }
@@ -640,8 +707,11 @@ func convertChatMessage(r rawChatMessage, selfID string) ChatMessage {
 		ID:       r.StoreID,
 		Time:     r.CreatedAt,
 		SenderID: r.SenderID,
-		FromMe:   selfID != "" && r.SenderID == selfID,
 		Revoked:  r.Revoked,
+	}
+	if selfID != "" {
+		fromMe := r.SenderID == selfID
+		m.FromMe = &fromMe
 	}
 	var c rawMessageContent
 	if json.Unmarshal([]byte(r.Content), &c) == nil {

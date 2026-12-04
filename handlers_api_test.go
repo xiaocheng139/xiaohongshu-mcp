@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -40,4 +41,29 @@ func TestRespondErrorLogLevel(t *testing.T) {
 			assert.Equal(t, tt.wantLevel, hook.LastEntry().Level)
 		})
 	}
+}
+
+// TestChatHandlersRejectInvalidParams 格式错误的 chat_id / kind 应在启动浏览器前返回 400。
+func TestChatHandlersRejectInvalidParams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := &AppServer{}
+
+	t.Run("invalid chat_id returns 400", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/chats/messages", strings.NewReader(`{"chat_id":"bad!"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		app.chatMessagesHandler(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("invalid kind returns 400", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/chats/list?kind=invalid", nil)
+
+		app.listChatsHandler(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
 }

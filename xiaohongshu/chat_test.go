@@ -44,15 +44,28 @@ func TestParseChatKind(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestParseChatID(t *testing.T) {
+	id, err := ParseChatID(" 138104998267790867 ")
+	require.NoError(t, err)
+	assert.Equal(t, testGroupID, id)
+
+	_, err = ParseChatID("bad-id!")
+	assert.Error(t, err)
+	_, err = ParseChatID("short")
+	assert.Error(t, err)
+}
+
 func TestChatListMergesSortsAndLimits(t *testing.T) {
-	groups, selfID, err := parseGroupChats([]byte(groupListBody))
+	groups, selfID, groupTotal, err := parseGroupChats([]byte(groupListBody))
 	require.NoError(t, err)
 	assert.Equal(t, testSelfID, selfID)
+	assert.Equal(t, 2, groupTotal)
 	assert.Equal(t, "备注名", groups[1].Name, "有备注时用备注名")
 	assert.Equal(t, 104, groups[0].MemberCount)
 
-	privates, _, err := parsePrivateChats([]byte(privateListBody))
+	privates, _, privateTotal, err := parsePrivateChats([]byte(privateListBody))
 	require.NoError(t, err)
+	assert.Equal(t, 1, privateTotal)
 
 	// 页面会重复请求同一页，合并后不应出现重复会话。
 	privates = mergeChats(privates, privates)
@@ -69,7 +82,7 @@ func TestBuildHistoryDecodesNestedContent(t *testing.T) {
 	msgs, err := parseHistory([]byte(groupHistoryBody))
 	require.NoError(t, err)
 
-	groups, selfID, err := parseGroupChats([]byte(groupListBody))
+	groups, selfID, _, err := parseGroupChats([]byte(groupListBody))
 	require.NoError(t, err)
 
 	s := imState{selfID: selfID, groups: groups, kind: ChatKindGroup, pages: 1, messages: map[int64]rawChatMessage{}}
@@ -86,28 +99,56 @@ func TestBuildHistoryDecodesNestedContent(t *testing.T) {
 	// 按时间升序
 	assert.Equal(t, []int64{10, 11, 12}, []int64{h.Messages[0].ID, h.Messages[1].ID, h.Messages[2].ID})
 
-	assert.Equal(t, ChatMessage{ID: 10, Time: 1795810980000, SenderID: testGroupID, Text: "[图片]", Revoked: true}, h.Messages[0])
+	f, tr := false, true
+	assert.Equal(t, ChatMessage{ID: 10, Time: 1795810980000, SenderID: testGroupID, FromMe: &f, Text: "[图片]", Revoked: true}, h.Messages[0])
 	assert.Equal(t, "大家好", h.Messages[1].Text, "front_chain 为空时退回 content")
-	assert.True(t, h.Messages[1].FromMe)
+	assert.Equal(t, &tr, h.Messages[1].FromMe)
 	assert.Equal(t, "群友A", h.Messages[2].Nickname)
 	assert.Equal(t, "@wspc Hi", h.Messages[2].Text)
-	assert.False(t, h.Messages[2].FromMe)
+	assert.Equal(t, &f, h.Messages[2].FromMe)
 }
 
-func TestBuildHistoryKeepsMostRecent(t *testing.T) {
-	s := imState{pages: 2, messages: map[int64]rawChatMessage{}}
-	for id := int64(1); id <= 5; id++ {
-		s.messages[id] = rawChatMessage{StoreID: id}
+func TestBuildHistoryKeepsMostRecentByCreatedAt(t *testing.T) {
+	// 故意让 store_id 和 created_at 顺序不一致，验证按 created_at 排序再截取。
+	s := imState{
+		pages: 2,
+		messages: map[int64]rawChatMessage{
+			1: {StoreID: 1, CreatedAt: 300},
+			2: {StoreID: 2, CreatedAt: 100},
+			3: {StoreID: 3, CreatedAt: 200},
+			4: {StoreID: 4, CreatedAt: 200},
+		},
 	}
 
 	all := buildHistory(s, testGroupID, 10)
 	assert.False(t, all.HasMore, "已取到序号 1，没有更早的消息")
+	assert.Equal(t, []int64{2, 3, 4, 1}, []int64{all.Messages[0].ID, all.Messages[1].ID, all.Messages[2].ID, all.Messages[3].ID})
+
+	// selfID 为空时 FromMe 应为 nil，而非 false。
+	assert.Nil(t, all.Messages[0].FromMe)
 
 	h := buildHistory(s, testGroupID, 2)
 	require.Len(t, h.Messages, 2)
 	assert.Equal(t, int64(4), h.Messages[0].ID)
-	assert.Equal(t, int64(5), h.Messages[1].ID)
+	assert.Equal(t, int64(1), h.Messages[1].ID)
 	assert.True(t, h.HasMore, "截断后还有更早的消息")
+}
+
+func TestHistoryExhaustedStopsPagination(t *testing.T) {
+	c := &imCapture{
+		state:   imState{messages: map[int64]rawChatMessage{}},
+		changed: make(chan struct{}, 1),
+	}
+	require.NoError(t, c.apply(epPrivateHistory, []byte(`{"code":0,"success":true,"data":{"out_message_list":[{"store_id":50,"created_at":1000}]}}`)))
+	snap := c.snapshot()
+	assert.True(t, snap.hasMore())
+
+	// 翻页返回空历史页：即使最小 store_id > 1，也应标记为已耗尽。
+	require.NoError(t, c.apply(epPrivateHistory, []byte(`{"code":0,"success":true,"data":{"out_message_list":[]}}`)))
+	snap = c.snapshot()
+	assert.False(t, snap.hasMore())
+	h := buildHistory(snap, "0123456789abcdef", 50)
+	assert.False(t, h.HasMore)
 }
 
 func TestClassifyIMURLIgnoresOtherChats(t *testing.T) {

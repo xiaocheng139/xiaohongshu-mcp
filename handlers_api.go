@@ -429,6 +429,12 @@ func (s *AppServer) listChatsHandler(c *gin.Context) {
 		}
 	}
 
+	if _, err := xiaohongshu.ParseChatKind(req.Kind); err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
 	result, err := s.xiaohongshuService.ListChats(c.Request.Context(), req.Kind, req.Limit)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "LIST_CHATS_FAILED",
@@ -448,7 +454,14 @@ func (s *AppServer) chatMessagesHandler(c *gin.Context) {
 		return
 	}
 
-	result, err := s.xiaohongshuService.GetChatMessages(c.Request.Context(), req.ChatID, req.Limit)
+	chatID, err := xiaohongshu.ParseChatID(req.ChatID)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
+	result, err := s.xiaohongshuService.GetChatMessages(c.Request.Context(), chatID, req.Limit)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "GET_CHAT_MESSAGES_FAILED",
 			"获取会话消息失败", err.Error())

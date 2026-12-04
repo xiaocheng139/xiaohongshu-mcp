@@ -902,7 +902,7 @@ Content-Type: application/json
 
 #### 8.1 获取会话列表
 
-按最近消息时间倒序返回私信和群聊会话，不会标记已读。
+按最近消息时间倒序返回首屏私信和群聊会话，不会标记已读。响应中的 `has_more` 表示平台总数超过本次返回条数（仅读取首屏，不自动翻页）。
 
 **请求**
 ```
@@ -921,6 +921,7 @@ GET /api/v1/chats/list?kind=group&limit=20
   "data": {
     "data": {
       "kind": "group",
+      "has_more": false,
       "chats": [
         {
           "chat_id": "138104998267790867",

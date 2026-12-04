@@ -643,7 +643,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 			Description: "读取一个私信或群聊最近的消息，按时间升序。chat_id 从 list_chats 获取。图片、笔记等非文字消息以「[图片]」「[笔记] 标题」等占位文本返回。注意：打开会话会被标记为已读。",
 			Annotations: &mcp.ToolAnnotations{
 				Title:        "Get Chat Messages",
-				ReadOnlyHint: true,
+				ReadOnlyHint: false,
 			},
 		},
 		withPanicRecovery("get_chat_messages", func(ctx context.Context, req *mcp.CallToolRequest, args GetChatMessagesArgs) (*mcp.CallToolResult, any, error) {

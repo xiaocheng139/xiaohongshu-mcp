@@ -667,13 +667,18 @@ func (s *XiaohongshuService) ListChats(ctx context.Context, kind string, limit i
 
 // GetChatMessages 获取会话最近的消息
 func (s *XiaohongshuService) GetChatMessages(ctx context.Context, chatID string, limit int) (*xiaohongshu.ChatHistory, error) {
+	parsedID, err := xiaohongshu.ParseChatID(chatID)
+	if err != nil {
+		return nil, err
+	}
+
 	b := newBrowser()
 	defer b.Close()
 
 	page := b.NewPage()
 	defer page.Close()
 
-	return xiaohongshu.NewChatAction(page).Messages(ctx, chatID, limit)
+	return xiaohongshu.NewChatAction(page).Messages(ctx, parsedID, limit)
 }
 
 func newBrowser() *headless_browser.Browser {
